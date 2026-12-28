@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   noteSchema,
   makeNote,
+  isBlank,
+  trashDaysLeft,
   sortNotes,
   dueStatus,
   convertNote,
@@ -11,6 +13,7 @@ import {
   matchesNoteView,
   listLines,
   mergeIntoPrevious,
+  mergeNotes,
   splitItem,
   pasteIntoItem,
   textInsertion,
@@ -41,6 +44,26 @@ describe("note contracts", () => {
       status: "active",
       version: 0,
     });
+  });
+  it("counts down a trashed note's 90 days", () => {
+    const deletedAt = Date.UTC(2026, 8, 1);
+    const left = (days: number) =>
+      trashDaysLeft(
+        { ...makeNote(), deletedAt },
+        new Date(deletedAt + days * 86400000),
+      );
+    expect([-0.5, 0, 1.5, 89.5, 95].map(left)).toEqual([90, 90, 89, 1, 0]);
+  });
+  it("treats a note as blank until it has text", () => {
+    const note = makeNote();
+    const item = { id: crypto.randomUUID(), text: " ", done: false };
+    expect(isBlank(note)).toBe(true);
+    expect(isBlank({ ...note, priority: "high", items: [item] })).toBe(true);
+    expect(isBlank({ ...note, items: [{ ...item, text: "Milk" }] })).toBe(
+      false,
+    );
+    expect(isBlank({ ...note, title: "Shopping" })).toBe(false);
+    expect(isBlank({ ...note, kind: "text", content: "Hello" })).toBe(false);
   });
   it("rejects impossible dates, unsafe colors, and oversized titles", () => {
     for (const patch of [
@@ -505,5 +528,115 @@ describe("nested list items", () => {
         items: [{ ...note.items[1], parentId: "not-a-uuid" }],
       }).success,
     ).toBe(false);
+  });
+});
+
+describe("merging an edit made on an older copy", () => {
+  const list = (...rows: string[]): Item[] => {
+    let parent = "";
+    return rows.map((row) => {
+      const text = row.replace(/^>/, "");
+      if (row === text) parent = text;
+      return row === text
+        ? { id: text, text, done: false }
+        : { id: text, text, done: false, parentId: parent };
+    });
+  };
+  const show = (note: Note | null) =>
+    note?.items.map(
+      (i) => `${i.parentId ? ">" : ""}${i.text}${i.done ? " x" : ""}`,
+    );
+  const base: Note = {
+    ...makeNote(),
+    title: "Trip",
+    version: 3,
+    items: list("a", "b", "c"),
+  };
+  const edit = (patch: Partial<Note>): Note => ({ ...base, ...patch });
+  const check = (items: Item[], id: string) =>
+    items.map((i) => (i.id === id ? { ...i, done: true } : i));
+  const reword = (items: Item[], id: string, text: string) =>
+    items.map((i) => (i.id === id ? { ...i, text } : i));
+
+  it("combines different changes and continues from the newer version", () => {
+    const merged = mergeNotes(
+      base,
+      edit({ items: [...check(base.items, "a"), ...list("mine")] }),
+      edit({
+        version: 5,
+        title: "Trip 2",
+        priority: "high",
+        items: [...check(base.items, "b"), ...list("theirs")],
+      }),
+    );
+    expect(merged).toMatchObject({
+      version: 5,
+      title: "Trip 2",
+      priority: "high",
+    });
+    expect(show(merged)).toEqual(["a x", "b x", "c", "mine", "theirs"]);
+  });
+  it("keeps the other side as is when nothing changed here", () => {
+    const theirs = edit({ version: 4, items: list("c", "a") });
+    expect(mergeNotes(base, base, theirs)).toEqual(theirs);
+  });
+  it("applies removals, but not over new text", () => {
+    const without = base.items.filter((i) => i.id !== "b");
+    expect(
+      show(mergeNotes(base, edit({ items: without }), edit({ version: 4 }))),
+    ).toEqual(["a", "c"]);
+    expect(
+      show(
+        mergeNotes(
+          base,
+          edit({ items: check(base.items, "b") }),
+          edit({ items: without }),
+        ),
+      ),
+    ).toEqual(["a", "c"]);
+    for (const [mine, theirs] of [
+      [without, reword(base.items, "b", "b2")],
+      [reword(base.items, "b", "b2"), without],
+    ])
+      expect(
+        show(mergeNotes(base, edit({ items: mine }), edit({ items: theirs }))),
+      ).toEqual(["a", "b2", "c"]);
+  });
+  it("keeps a new order from either side, and nesting", () => {
+    const moved = list("c", "a", "b");
+    const added = list("a", "new", "b", "c");
+    for (const [mine, theirs] of [
+      [moved, added],
+      [added, moved],
+    ])
+      expect(
+        show(mergeNotes(base, edit({ items: mine }), edit({ items: theirs }))),
+      ).toEqual(["c", "a", "new", "b"]);
+    expect(
+      show(
+        mergeNotes(
+          base,
+          edit({ items: list("a", ">b", "c") }),
+          edit({ items: check(base.items, "c") }),
+        ),
+      ),
+    ).toEqual(["a", ">b", "c x"]);
+  });
+  it("gives up when both changed the same thing", () => {
+    for (const [mine, theirs] of [
+      [{ title: "Mine" }, { title: "Theirs" }],
+      [{ dueDate: "2026-12-24" }, { dueDate: "2026-12-25" }],
+      [
+        { items: reword(base.items, "a", "a1") },
+        { items: reword(base.items, "a", "a2") },
+      ],
+      // The edit would end up hidden in the trash or in the other format.
+      [{ title: "Mine" }, { status: "trashed", deletedAt: 1 }],
+      [{ kind: "text", items: [], content: "a" }, { title: "Theirs" }],
+      [{ title: "Mine" }, { kind: "text", items: [], content: "a" }],
+    ] as [Partial<Note>, Partial<Note>][])
+      expect(mergeNotes(base, edit(mine), edit(theirs))).toBeNull();
+    const same = { title: "Same", collapsed: true };
+    expect(mergeNotes(base, edit(same), edit(same))).toMatchObject(same);
   });
 });

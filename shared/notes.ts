@@ -18,8 +18,22 @@ export const colorPalette = [
   { name: "Indigo", color: "#2c3050" },
   { name: "Berry", color: "#492345" },
 ];
+// Labels for the priorities, in full and where space is short.
+export const priorityLabels = {
+  low: { label: "Low", short: "Low" },
+  medium: { label: "Medium", short: "Med" },
+  high: { label: "High", short: "High" },
+  critical: { label: "Critical", short: "Crit" },
+};
+// Notes in the trash are deleted for good after this many days.
+export const TRASH_DAYS = 90;
+export function trashDaysLeft(note: Note, now: Date) {
+  if (!note.deletedAt) return TRASH_DAYS;
+  const passed = Math.floor((now.getTime() - note.deletedAt) / 86400000);
+  return Math.min(TRASH_DAYS, Math.max(0, TRASH_DAYS - passed));
+}
 const itemTextLimit = 5000;
-const maxItems = 1000;
+export const maxItems = 1000;
 export const colors = colorPalette.map(({ color }) => color);
 const legacyColors = [
   "#ffffff",
@@ -98,6 +112,11 @@ export function makeNote(): Note {
     updatedAt: Date.now(),
     deletedAt: null,
   };
+}
+// Nothing written yet, whatever its color or priority. A new note isn't saved
+// while it is blank.
+export function isBlank(note: Note) {
+  return !`${note.title}${note.content}${note.items.map((i) => i.text).join("")}`.trim();
 }
 export function sortNotes(notes: Note[]) {
   return [...notes].sort(
@@ -468,4 +487,80 @@ export function textInsertion(before: string, after: string) {
     to--;
   }
   return { start, end, text: after.slice(start, to) };
+}
+// Three-way merge for an edit made on an older copy of a note, such as one
+// made offline: keeps what each side changed since `base`. Returns null when
+// both changed the same text or setting, or one side's edit would be hidden by
+// the other converting or trashing the note; the caller then keeps both.
+export function mergeNotes(base: Note, mine: Note, theirs: Note): Note | null {
+  if (mine.kind !== base.kind || theirs.kind !== base.kind) return null;
+  if (
+    theirs.status === "trashed" &&
+    base.status !== "trashed" &&
+    mine.status !== "trashed"
+  )
+    return null;
+  const merged = { ...theirs };
+  for (const field of [
+    "title",
+    "content",
+    "pinned",
+    "status",
+    "color",
+    "priority",
+    "dueDate",
+    "showCompleted",
+    "collapsed",
+  ] as const) {
+    if (mine[field] === base[field] || mine[field] === theirs[field]) continue;
+    // Two changes to a yes/no setting always agree.
+    if (typeof mine[field] !== "boolean" && theirs[field] !== base[field])
+      return null;
+    Object.assign(merged, { [field]: mine[field] });
+  }
+  const items = mergeItems(base.items, mine.items, theirs.items);
+  return items && { ...merged, items };
+}
+function mergeItems(base: Item[], mine: Item[], theirs: Item[]) {
+  const byId = (items: Item[]) => new Map(items.map((i) => [i.id, i]));
+  const [before, ours, others] = [byId(base), byId(mine), byId(theirs)];
+  const kept = new Map<string, Item>();
+  for (const id of new Set([...ours.keys(), ...others.keys()])) {
+    const old = before.get(id);
+    const a = ours.get(id);
+    const b = others.get(id);
+    if (a && b) {
+      if (a.text !== b.text && a.text !== old?.text && b.text !== old?.text)
+        return null;
+      kept.set(
+        id,
+        withParent(
+          {
+            ...b,
+            text: a.text === old?.text ? b.text : a.text,
+            done: a.done === old?.done ? b.done : a.done,
+          },
+          a.parentId === old?.parentId ? b.parentId : a.parentId,
+        ),
+      );
+    } else {
+      // Added on one side, or removed on the other. New text outlasts removal.
+      const only = (a ?? b)!;
+      if (only.text !== old?.text) kept.set(id, only);
+    }
+  }
+  // Follow my order if I moved anything, otherwise theirs. Items only the
+  // other side has go after the item they followed there.
+  const moved = mine.filter((i) => before.has(i.id));
+  const unmoved = base.filter((i) => ours.has(i.id));
+  const [lead, rest] = moved.some((item, i) => item.id !== unmoved[i].id)
+    ? [mine, theirs]
+    : [theirs, mine];
+  const order = lead.map((i) => i.id);
+  rest.forEach(({ id }, i) => {
+    if (!order.includes(id))
+      order.splice(i ? order.indexOf(rest[i - 1].id) + 1 : 0, 0, id);
+  });
+  const items = normalizeItems(order.flatMap((id) => kept.get(id) ?? []));
+  return items.length > maxItems ? null : items;
 }

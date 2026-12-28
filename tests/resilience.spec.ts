@@ -23,7 +23,7 @@ test("retains offline edits through refresh and retries a lost successful respon
   );
   const title = `Offline draft ${Date.now()}`;
   await editor.getByLabel("Note title").fill(title);
-  await expect(editor.getByRole("status")).toHaveText("Waiting to sync");
+  await expect(editor.getByRole("status")).toHaveText("Saved offline");
   await editor.getByRole("button", { name: "Close", exact: true }).click();
   await page.reload();
   await expect(
@@ -159,6 +159,8 @@ test("a delayed refresh cannot replace newer acknowledged edits", async ({
   release();
   await received;
   await expect(editor.getByLabel("Note title")).toHaveValue(title);
+  // The app fetches again after dropping that refresh.
+  await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
 test("an expired Access session keeps unsynced drafts for after signing in again", async ({
@@ -178,7 +180,7 @@ test("an expired Access session keeps unsynced drafts for after signing in again
   const title = `Draft across sign-in ${Date.now()}`;
   await page.getByLabel("Note title").fill(title);
   await expect
-    .poll(() => page.evaluate(() => sessionStorage.getItem("keep.pending.v1")))
+    .poll(() => page.evaluate(() => JSON.stringify({ ...localStorage })))
     .toContain(title);
   // Once its session expires, Access redirects API calls to its login page.
   await page.route("**/api/notes", (route) =>
@@ -193,6 +195,10 @@ test("an expired Access session keeps unsynced drafts for after signing in again
   await expect(
     page.getByText("Your Cloudflare Access session has expired."),
   ).toBeVisible();
+  // The note being edited stays open until its owner is ready to sign in.
+  const editor = page.getByRole("dialog");
+  await expect(editor.getByRole("status")).toHaveText("Sign in to sync");
+  await editor.getByRole("button", { name: "Close", exact: true }).click();
   await page.unrouteAll();
   await page
     .getByRole("button", { name: "Sign in again", exact: true })

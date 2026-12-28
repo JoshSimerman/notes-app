@@ -1,8 +1,13 @@
 import { Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
-import { notes, cleanup } from "./notes";
-import { backup, snapshot } from "./backup";
-import { accessIdentity, configured, isLocal } from "./security";
+import { notes } from "./notes";
+import { backupStatus, nightly, snapshot } from "./backup";
+import {
+  accessIdentity,
+  configured,
+  contentSecurityPolicy,
+  isLocal,
+} from "./security";
 import type { Bindings, Env } from "./env";
 
 const app = new Hono<Bindings>();
@@ -25,10 +30,7 @@ app.use("*", async (c, next) => {
   c.header("X-Frame-Options", "DENY");
   c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
   if (!local) c.header("Strict-Transport-Security", "max-age=31536000");
-  c.header(
-    "Content-Security-Policy",
-    `default-src 'self'; script-src 'self'${local ? " 'unsafe-inline'" : ""}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'${local ? " ws: wss:" : ""}; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
-  );
+  c.header("Content-Security-Policy", contentSecurityPolicy(local));
 });
 app.use(
   "/api/*",
@@ -77,13 +79,21 @@ app.get("/api/export", async (c) => {
   );
   return c.json(data);
 });
+app.get("/api/backup", async (c) => c.json(await backupStatus(c.env)));
 app.route("/api", notes);
 app.all("/api/*", (c) => c.json({ error: "Not found." }, 404));
+// The installed app opens "/" from the device, so it signs in through this
+// address: Access shows its login on the way, then this returns to the app.
+app.get("/signin", (c) => c.redirect("/"));
 app.get("*", (c) => c.env.ASSETS.fetch(c.req.raw));
 app.onError((error, c) => {
-  if (error instanceof SyntaxError)
-    return c.json({ error: "Invalid request." }, 400);
-  console.error("Request failed", error.name);
+  // A JSON error quotes the text it couldn't read, which could be a note.
+  console.error(
+    "Request failed",
+    c.req.method,
+    c.req.routePath,
+    error instanceof SyntaxError ? error.name : (error.stack ?? error.message),
+  );
   return c.json(
     { error: "Temporarily unavailable. Your edits will retry." },
     503,
@@ -91,6 +101,5 @@ app.onError((error, c) => {
 });
 export default {
   fetch: app.fetch,
-  scheduled: (_event: ScheduledController, env: Env, ctx: ExecutionContext) =>
-    ctx.waitUntil(Promise.all([cleanup(env), backup(env)])),
+  scheduled: (_event: ScheduledController, env: Env) => nightly(env),
 };

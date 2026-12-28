@@ -2,9 +2,11 @@ import {
   useLayoutEffect,
   useRef,
   type ButtonHTMLAttributes,
+  type MouseEvent,
   type ReactNode,
 } from "react";
 import { X } from "lucide-react";
+import { useStable } from "../hooks";
 
 export function IconButton({
   label,
@@ -37,12 +39,26 @@ export function Modal({
   className?: string;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  // Selecting text can end outside the dialog; only a click that also started
+  // outside closes it.
+  const pressedOutside = useRef(false);
+  const isOutside = (e: MouseEvent) => {
+    const rect = dialog.current!.getBoundingClientRect();
+    return (
+      e.target === dialog.current &&
+      (e.clientX < rect.left ||
+        e.clientX > rect.right ||
+        e.clientY < rect.top ||
+        e.clientY > rect.bottom)
+    );
+  };
+  const opened = useStable(() => onOpen?.());
   useLayoutEffect(() => {
     const el = dialog.current!;
     el.showModal();
-    onOpen?.();
+    opened();
     return () => el.close();
-  }, []);
+  }, [opened]);
   return (
     <dialog
       ref={dialog}
@@ -52,17 +68,11 @@ export function Modal({
         e.preventDefault();
         onClose();
       }}
+      onPointerDown={(e) => {
+        pressedOutside.current = isOutside(e);
+      }}
       onClick={(e) => {
-        if (e.target === dialog.current) {
-          const rect = dialog.current!.getBoundingClientRect();
-          if (
-            e.clientX < rect.left ||
-            e.clientX > rect.right ||
-            e.clientY < rect.top ||
-            e.clientY > rect.bottom
-          )
-            onClose();
-        }
+        if (pressedOutside.current && isOutside(e)) onClose();
       }}
     >
       {children}

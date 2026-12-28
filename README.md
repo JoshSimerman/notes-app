@@ -40,11 +40,11 @@ Screenshots use demo notes; regenerate them with `npm run screenshots`.
 
 Visit your installation's HTTPS address and sign in through Cloudflare Access with an email address its policy allows, using whichever login methods the installation offers (for example an emailed one-time PIN or an identity provider). The app has no login page, password, or registration of its own; once Access lets you through, the workspace opens directly.
 
-The session lasts as long as the Access application's session duration. Use the sign-out icon in the header (in the ☰ menu on a phone) on a shared or public machine: it waits for pending edits to sync, then signs that browser out of Access. If the session expires while the app is open, it shows **Your Cloudflare Access session has expired.** with a **Sign in again** button; unsynced edits in that tab sync after you sign back in. Revoking your Access sessions in the Zero Trust dashboard signs out every device. See [docs/CLOUDFLARE-ACCESS.md](docs/CLOUDFLARE-ACCESS.md).
+The session lasts as long as the Access application's session duration. Use the sign-out icon in the header (in the ☰ menu on a phone) on a shared or public machine: it waits for pending edits to sync, removes the notes stored on that device, then signs that browser out of Access. If a note's latest changes can't be saved, for example because it is too long, it asks before discarding them. If the session expires, the notes already on the device stay readable under **Your Cloudflare Access session has expired.** and a **Sign in again** button; edits sync after you sign back in. Revoking your Access sessions in the Zero Trust dashboard signs out every device. See [docs/CLOUDFLARE-ACCESS.md](docs/CLOUDFLARE-ACCESS.md).
 
 ### Capture and edit
 
-- **New note** creates a Medium-priority checklist. Add a title and as many items as needed.
+- **New note** creates a Medium-priority checklist. Add a title and as many items as needed. It is saved once it has some text; closing it empty leaves nothing behind.
 - Click an item's text on its card to open that item in the editor, with the caret at the clicked text position. Titles and plain-text notes behave the same way. Autosaving does not reset the caret.
 - Click directly on a checkbox to complete an item. Clicking anywhere else on a card that isn't a control opens the note; a near miss beside a checkbox never toggles it.
 - In a checklist, Enter adds an item (moving any text after the cursor into it), Shift+Enter inserts a line break, and Backspace at the start of an item joins it onto the item above (removing it if empty). Empty items left at the end of the list are removed when the editor closes. Pasting several lines into an item makes one item per line, without their bullets, numbers, or checkboxes. The add and remove icons work without a keyboard, and removing an item that has text shows **Undo** for a few seconds. On a phone the editor closes with the back arrow at its top left.
@@ -55,6 +55,14 @@ The session lasts as long as the Access application's session duration. Use the 
 - There is no edit mode or Save button. Changes update immediately and normally save after a short pause. Wait for **All saved** (the cloud icon beside Settings, or the status at the top of the editor) before closing the tab or browser.
 
 To add Notes to a phone's home screen, open it in the browser and use **Add to Home Screen** (Safari's Share menu, or Chrome's menu). It opens full screen like an app.
+
+### Offline
+
+After it has been opened once with a connection, Notes opens without one. It shows the notes from the last sync straight away, whether the device is offline or on a connection too weak to load anything, and updates them when it can reach the server.
+
+While offline, the header says **Offline** and a line above the notes says when they were last synced. You can read, search, add, edit, and check off notes as usual; the editor shows **Saved offline**. Changes are kept on the device, even if the app is closed, and sync the next time it is open with a connection. Emptying the trash, changing the note width, exporting, and signing out need a connection.
+
+On an iPhone, the home-screen app and Safari keep separate copies, so open the one you will use once before a trip. Safari may clear a site's data after a week without a visit; the home-screen app is not subject to that limit.
 
 The editor is centered on desktop and full screen on narrow mobile displays. Keyboard focus is contained in the dialog, and Escape closes it on keyboards that provide that key.
 
@@ -94,8 +102,10 @@ Amber and red header counts flag active checklists with at least one unfinished 
 flowchart TB
   subgraph browser["Browser or home-screen app"]
     ui["React SPA<br/>cards, editor, useNotes save queue"]
-    journal[("sessionStorage<br/>unsaved draft journal")]
-    ui <--> journal
+    device[("On the device<br/>last synced notes, unsent edits")]
+    sw["Service worker<br/>app files for offline use"]
+    ui <--> device
+    sw --> ui
   end
 
   access["Cloudflare Access<br/>sign-in, allow policy, session"]
@@ -158,8 +168,9 @@ The lockfile records the exact dependency versions. The current major-version st
 | **System fonts and local assets**        | No external font requests or stock imagery. Generated icons (`scripts/generate-icon.mjs`) identify the app, its browser tab, and its home-screen install; notes themselves are the primary content.                                                                |
 | **Permanent dark theme**                 | Consistent notes, dialogs, autofill, and native controls. Solid muted note colors provide distinction without bright surfaces or decorative gradients.                                                                                                             |
 | **Plain text, not rich HTML**            | Predictable editing, a smaller security surface, and fewer formatting controls. HTML in a note is displayed as text, not executed.                                                                                                                                 |
-| **Polling, not real-time collaboration** | A single owner benefits from simple cross-device refresh. Polling avoids WebSocket infrastructure and multi-user merge algorithms.                                                                                                                                 |
-| **Recover both versions on conflict**    | An explicit recovered copy is safer than silently choosing one device's edits. No claim of automatic line-by-line merging.                                                                                                                                         |
+| **Polling, not real-time collaboration** | A single owner benefits from simple cross-device refresh. Polling avoids WebSocket infrastructure.                                                                                                                                                                 |
+| **Merge, or keep both versions**         | Changes to different items or settings of a note combine. When two devices change the same text, an explicit recovered copy is safer than silently choosing one.                                                                                                   |
+| **Open from the device first**           | The app and notes on the device show before any request, even online, because a weak connection can hang far longer than being offline. A small hand-written service worker covers this without a PWA framework.                                                   |
 | **Stable sorting**                       | Note position reflects explicit organization, not the incidental time of an autosave or number of completed tasks.                                                                                                                                                 |
 
 ## Data and saving
@@ -170,16 +181,16 @@ The `notes` table stores a JSON document plus indexed/queryable status, deletion
 
 ### Save lifecycle
 
-1. An edit updates the UI immediately and journals the unsaved state in the current tab's `sessionStorage`.
+1. An edit updates the UI immediately and journals the unsaved state in `localStorage`.
 2. A per-note queue waits about 500 ms after the latest edit, then sends the complete note with its version and a unique mutation ID.
 3. The Worker validates the document and conditionally writes it only if the saved version still matches. The server owns creation/update/deletion timestamps.
 4. Acknowledged saves advance the version and clear that saved draft. Further typing during a request stays queued for another write.
 5. A lost response is retried with the same mutation ID, allowing the server to recognize the already-applied write. Transient failures retry after about five seconds.
-6. Conflicting edits or expired-trash conflicts preserve local work in an active `(recovered)` note and show a notice. Invalid or oversized writes remain marked as needing attention until corrected.
+6. If the note changed elsewhere meanwhile, the two sets of changes are merged and sent again. When both sides changed the same text or setting, or the note expired from the trash, local work is preserved in an active `(recovered)` note with a notice. Invalid or oversized writes remain marked as needing attention until corrected.
 
-Visible tabs fetch remote changes every 20 seconds, and on window focus or coming online. Pending local notes are not overwritten by polling. This is eventual refresh, not live collaborative editing; settings use last successful write rather than note-style conflict copies.
+Visible tabs fetch remote changes every 20 seconds, and on returning to the app or coming online. Pending local notes are not overwritten by polling. This is eventual refresh, not live collaborative editing; settings use last successful write rather than note-style conflict copies.
 
-The app warns before leaving with unsaved notes where the browser allows it. Sign out waits for pending saves and stays signed in if they cannot finish. A draft journal helps with refreshes and interrupted connections, but **does not guarantee recovery after a tab is closed, storage is cleared, or the browser discards it**. This is not a fully offline app: the home-screen install is a web app manifest only, with no service worker or offline note cache.
+The app warns before leaving while a save is still in progress, where the browser allows it. Offline there is nothing to wait for, so it does not. Sign out waits for pending saves and stays signed in if they cannot finish. Unsent edits survive closing the app, but **not clearing the browser's storage**, and they reach other devices only once the app is open with a connection; there is no background sync.
 
 ### Limits
 
@@ -201,23 +212,26 @@ Every request passes through the middleware in `worker/index.ts`, in this order:
 2. **Body limit** (`/api/*`). Bodies over 1 MiB get `413`.
 3. **CSRF guard** (`/api/*`, anything but `GET`/`HEAD`). Requires the exact `Origin`, `X-Keep-Request: 1`, and a JSON `Content-Type`. The custom header forces a CORS preflight that a cross-site page cannot pass.
 4. **Access** (`/api/*`). `503` if `ACCESS_TEAM_DOMAIN` or `ACCESS_AUD` is missing or malformed, `401` if the `Cf-Access-Jwt-Assertion` token does not verify. The verified email is stored on the Hono context.
-5. **Routes.** `/api/session` and `/api/export`, then the notes router (`worker/notes.ts`). Unknown `/api/*` paths get a JSON `404`.
-6. **Assets.** Every other `GET` goes to the `ASSETS` binding, with SPA fallback to `index.html`. `run_worker_first` in the Wrangler config sends static files through step 1 too, so they get the same host check and headers.
+5. **Routes.** `/api/session`, `/api/export`, and `/api/backup`, then the notes router (`worker/notes.ts`). Unknown `/api/*` paths get a JSON `404`.
+6. **Sign-in return.** `GET /signin` redirects to `/`; see [Offline storage](#offline-storage).
+7. **Assets.** Every other `GET` goes to the `ASSETS` binding, with SPA fallback to `index.html`. `run_worker_first` in the Wrangler config sends static files through step 1 too, so they get the same host check and headers.
 
-`app.onError` turns malformed JSON (`SyntaxError`) into `400` and any other exception into a generic `503`. Only the error class is logged, never note contents.
+Malformed JSON gets `400`, like any other invalid input. `app.onError` turns every other exception into a generic `503` and logs the method, route, and stack trace, never note contents.
 
 ### API
 
 All routes are same-origin and behind Access. Mutations need the CSRF headers above.
 
-| Route                | Request                       | Responses                                                                                                                                                                             |
-| -------------------- | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/session`   |                               | `{ email, local }`. `email` comes from the Access token (`null` in local development).                                                                                                |
-| `GET /api/notes`     |                               | `{ notes, noteWidth }`: every note except trash older than 90 days.                                                                                                                   |
-| `PUT /api/notes/:id` | `{ note, mutationId }` (UUID) | `200 { note }` with the saved note; `409 { error, current }` on a version conflict; `410` for expired trash; `400` for an invalid note or mismatched ID; `413` for an oversized body. |
-| `PUT /api/settings`  | `{ noteWidth }` (240–440)     | `200 { noteWidth }` or `400`.                                                                                                                                                         |
-| `DELETE /api/trash`  | `{ ids }` (UUIDs)             | `200 { deleted }`: permanently deletes the listed notes that are still in the trash; others are left alone. `400` for an invalid list.                                                |
-| `GET /api/export`    |                               | The [export document](#scheduled-jobs-and-the-export-format) as an attachment named `notes-export-YYYY-MM-DD.json`.                                                                   |
+| Route                | Request                       | Responses                                                                                                                                                                                                                                     |
+| -------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/session`   |                               | `{ email, local }`. `email` comes from the Access token (`null` in local development).                                                                                                                                                        |
+| `GET /api/notes`     |                               | `{ notes, noteWidth, tag, unreadable }`: every note except trash older than 90 days. With an `X-Keep-Tag` header naming the current `tag`: `{ unchanged: true }`. `unreadable` counts stored notes that are not valid JSON and were left out. |
+| `PUT /api/notes/:id` | `{ note, mutationId }` (UUID) | `200 { note }` with the saved note; `409 { error, current }` on a version conflict; `410` for expired trash; `400` for an invalid note or mismatched ID; `413` for an oversized body.                                                         |
+| `PUT /api/settings`  | `{ noteWidth }` (240–440)     | `200 { noteWidth }` or `400`.                                                                                                                                                                                                                 |
+| `DELETE /api/trash`  | `{ ids }` (UUIDs)             | `200 { deleted }`: permanently deletes the listed notes that are still in the trash; others are left alone. `400` for an invalid list.                                                                                                        |
+| `GET /api/export`    |                               | The [export document](#scheduled-jobs-and-the-export-format) as an attachment named `notes-export-YYYY-MM-DD.json`.                                                                                                                           |
+
+`GET /api/backup` returns `{ enabled, latest }`: whether the `BACKUPS` bucket is bound, and the date of its newest backup.
 
 There is no create route or single-note delete. A note is created by its first `PUT` with `version: 0`; archive, trash, restore, and completion are ordinary updates to `status` or `items`. Physical deletion happens in the scheduled cleanup or through **Empty trash**, which syncs pending edits first so a queued save can't bring a deleted note back as a recovered copy.
 
@@ -239,33 +253,49 @@ There is no create route or single-note delete. A note is created by its first `
 
 ### Save and sync protocol
 
-The client (`src/useNotes.ts`) keeps a `pending` map of notes with unsent changes. Each entry holds the `desired` note, a `generation` counter bumped on every edit, and the `flight` (the copy and `mutationId` currently being sent). The map is mirrored to `sessionStorage` so a refresh does not lose it.
+The client (`src/useNotes.ts`) keeps a `pending` map of notes with unsent changes. Each entry holds the `desired` note, a `generation` counter bumped on every edit, the `base` (the saved note the edit started from), and the `flight` (the copy and `mutationId` currently being sent). The map is mirrored to `localStorage` so closing the app does not lose it.
 
 1. An edit replaces `desired`, bumps `generation`, and schedules a send 500 ms later (debounced per note). At most one request per note is in flight.
 2. The server loads the stored row. If `last_mutation` equals the request's `mutationId`, the write already happened, so it returns the stored note. This makes retries after a lost response safe.
 3. Otherwise the request's `version` must equal the stored version (or be `0` for a new note). The write is a conditional `UPDATE ... WHERE id = ? AND version = ?` (or `INSERT ... ON CONFLICT DO NOTHING`), so two concurrent writers cannot both succeed. The server sets `version + 1`, `createdAt`, `updatedAt`, and `deletedAt`.
 4. On `200`, if no edit happened during the flight, the entry is removed. Otherwise the newer `desired` is rebased onto the returned version and sent again.
-5. On `409` or `410`, the local edits are saved as a new `(recovered)` note and the server's current copy is kept, so neither side's work is lost. `401` shows the Access expiry screen, `400` and `413` mark the note as needing attention, and anything else retries after 5 seconds.
+5. On `409`, `mergeNotes` in `shared/notes.ts` combines `desired` with the server's current copy, using `base` to tell what each side changed, and the result is sent on top of the current version. If they conflict, and on `410`, the local edits are saved as a new `(recovered)` note and the server's current copy is kept, so neither side's work is lost. `401` shows the Access expiry notice, `400` and `413` mark the note as needing attention, and anything else retries after 5 seconds.
 
-Polling (`GET /api/notes` every 20 seconds while the tab is visible, plus on focus and when coming online) never overwrites notes in `pending`. An `editGeneration` counter discards a poll response if any edit or acknowledgment happened while it was in flight, and an `epoch` counter discards responses that arrive after the workspace unmounted.
+Polling (`GET /api/notes` every 20 seconds while the tab is visible, plus on focus and when coming online) never overwrites notes in `pending`. An `editGeneration` counter discards a poll response if any edit or acknowledgment happened while it was in flight, and an `epoch` counter discards responses that arrive after the workspace unmounted. A discarded poll is repeated once the edits are saved. Each poll sends the `tag` of the notes it already has, a hash of every note's `last_mutation` and the note width, so an unchanged collection is neither read in full nor sent again.
+
+Notes that arrive from the server are drawn synchronously (`flushSync`), so the next keystroke always builds on the newest copy. Notes that did not change keep the same object, and `NoteCard` is memoized, so only cards that changed are drawn again. Keep the callbacks passed to it stable (`useStable` in `src/hooks.ts`).
+
+### Offline storage
+
+`src/offline.ts` keeps two things on the device:
+
+- **Snapshot** (Cache Storage, `keep.notes.v1`): the last synced notes, note width, signed-in email, and sync time. It is rewritten after every acknowledged save and every poll that brings changes, and otherwise every five minutes. An acknowledged edit leaves the journal only after the snapshot contains it.
+- **Journal** (`localStorage`, `keep.pending.v2.<id>`): one per open tab, so tabs never overwrite each other's. Each tab holds a [Web Lock](https://developer.mozilla.org/docs/Web/API/Web_Locks_API) named after its journal. When a tab closes or a phone ends the app, the lock is released and another open tab, or the next one to open, takes over the edits.
+
+`src/sw.js` is the service worker. It stores only the app's own files and never handles `/api`. The `serviceWorker` plugin in `vite.config.ts` adds the file list and a version derived from their contents, so any change to the app installs a new version. Points to keep in mind when changing it:
+
+- It exists only in production builds, not under `npm run dev`. Use `npm run build` and `npm run preview` to try it.
+- `/` is always answered from the device, so a page reload never reaches Cloudflare Access. **Sign in again** goes to `/signin` instead, which the service worker leaves alone: Access shows its login, then the Worker redirects to `/`.
+- A new version installs only if every file arrives intact, so an expired session or a half-finished deployment leaves the installed version working. The first visit after a deployment still opens the old version; the new one takes over when the app is next opened, or once it goes out of view with no note open.
+- Signing out first waits for every open tab to send its edits. It then deletes the snapshot, the app files, and the service worker, and closes the notes in the other tabs. A tab that was open at the time cannot store notes again until it signs in. If the browser refuses any of this, the rest still runs and a message says notes may remain.
 
 ### Cloudflare Access verification
 
-`worker/security.ts` verifies the Access token with Hono's JWT utilities. It fetches the team's signing keys from `https://<ACCESS_TEAM_DOMAIN>/cdn-cgi/access/certs` and caches them per Worker isolate for up to an hour. A token signed with an unknown key ID triggers an early refetch, at most once a minute, so key rotation works without letting bad tokens force a fetch on every request. It then checks the RS256 signature, `iss` (the team domain), `aud` (`ACCESS_AUD`), and that `exp` is present and in the future. If the keys cannot be fetched, the request fails with `503` rather than being let through.
+`worker/security.ts` verifies the Access token with Hono's JWT utilities. It fetches the team's signing keys from `https://<ACCESS_TEAM_DOMAIN>/cdn-cgi/access/certs` and caches them per Worker isolate for up to an hour. A token signed with an unknown key ID triggers an early refetch, at most once a minute, so key rotation works without letting bad tokens force a fetch on every request. It then checks the RS256 signature, `iss` (the team domain), `aud` (`ACCESS_AUD`), and that `exp` is present and in the future. If the keys cannot be fetched, keys the isolate already has keep working for up to a day; a token signed with any other key fails with `503` rather than being let through.
 
 `isLocal()` is the only bypass: `ENVIRONMENT=development` **and** a loopback hostname. `check:deploy` refuses a production config with any other `ENVIRONMENT`.
 
 ### Frontend structure
 
-There is no router or state library. `src/App.tsx` loads `/api/session`, then renders either the Access expiry screen or `Workspace`, which owns the view filter, search, the open editor, settings, the undo message, and keyboard shortcuts. All note state lives in the `useNotes` hook; components receive a note and an `onChange` callback and never call the API directly. Every change goes through `Workspace`'s `change()`, which is also where status changes are noticed so the undo message can reverse them.
+There is no router or state library. `src/App.tsx` loads `/api/session`, then renders either the Access expiry screen or `src/Workspace.tsx`, which owns the view filter, search, the open editor, settings, the undo message, and keyboard shortcuts. All note state lives in the `useNotes` hook; components receive a note and an `onChange` callback and never call the API directly. A new note is a draft held by `Workspace` until it has text. Every change goes through `Workspace`'s `change()`, which is also where status changes are noticed so the undo message can reverse them.
 
-`src/api.ts` sends requests with `redirect: "manual"`. When the Access session has expired, Access answers an API call with a redirect to its login page; the resulting `opaqueredirect` response is reported as a `401`, so the app shows **Sign in again** instead of failing on a cross-origin redirect.
+`src/api.ts` sends requests with `redirect: "manual"`. When the Access session has expired, Access answers an API call with a redirect to its login page; the resulting `opaqueredirect` response is reported as a `401`, so the app shows **Sign in again** instead of failing on a cross-origin redirect. A request that gets no usable answer marks the app offline.
 
 Styling is one plain CSS file with no framework. Icons come from `lucide-react`, and native elements (`<dialog>`, date and color inputs, checkboxes) are used where possible.
 
 ### Scheduled jobs and the export format
 
-The daily Cron Trigger runs `cleanup()` (deletes notes whose trash period has ended) and `backup()` (in `worker/backup.ts`) in parallel. `backup()` writes `backups/notes-YYYY-MM-DD.json` to the `BACKUPS` R2 bucket and deletes keys older than 30 days; it does nothing if the binding is absent. The nightly backup and `GET /api/export` produce the same document:
+The daily Cron Trigger runs `cleanup()` (deletes notes whose trash period has ended) and `backup()` (in `worker/backup.ts`) in parallel; if one fails the other still finishes, and the run is marked as failed in the Cloudflare dashboard. The app shows a warning when the newest backup is more than two nights old. `backup()` writes `backups/notes-YYYY-MM-DD.json` to the `BACKUPS` R2 bucket and deletes keys older than 30 days; it does nothing if the binding is absent. The nightly backup and `GET /api/export` produce the same document:
 
 ```json
 {
@@ -277,7 +307,7 @@ The daily Cron Trigger runs `cleanup()` (deletes notes whose trash period has en
 }
 ```
 
-Each entry in `notes` is a complete note as defined by `noteSchema`. `scripts/restore-backup.mjs` (`npm run restore`) turns the document into SQL upserts for `wrangler d1 execute`, giving each restored note a fresh `last_mutation`. Bump `version` in the format if its shape changes, and keep the restore script able to read older versions.
+Each entry in `notes` is a complete note as defined by `noteSchema`. `scripts/restore-backup.mjs` (`npm run restore`) turns the document into SQL upserts for `wrangler d1 execute`, giving each restored note a fresh `last_mutation` and splitting long notes to stay under D1's 100 KB limit per statement. A stored note that is not valid JSON goes in an extra `unreadable` array as its original text, which the restore script skips. Bump `version` in the format if its shape changes, and keep the restore script able to read older versions.
 
 ### Extending the app
 
@@ -290,15 +320,15 @@ Each entry in `notes` is a complete note as defined by `noteSchema`. `scripts/re
 
 Security is layered, but this is not an independently audited or end-to-end encrypted vault.
 
-**Transport and origins.** Production accepts only the configured HTTPS origin. HTTP GET/HEAD requests to that host redirect to HTTPS; plaintext writes and alternate hosts are rejected. `workers.dev` and preview URLs are disabled. The Worker emits HSTS, no-store, nosniff, frame restrictions, a referrer policy, permissions policy, and CSP. Scripts are restricted to this origin, frames are disallowed (`frame-src 'none'`), and inline styles are permitted for note colors and UI styling.
+**Transport and origins.** Production accepts only the configured HTTPS origin. HTTP GET/HEAD requests to that host redirect to HTTPS; plaintext writes and alternate hosts are rejected. `workers.dev` and preview URLs are disabled. The Worker emits HSTS, no-store, nosniff, frame restrictions, a referrer policy, permissions policy, and CSP. Scripts are restricted to this origin, frames are disallowed (`frame-src 'none'`), and inline scripts and style blocks are blocked.
 
 **Cloudflare Access.** The app has no password, login page, or session of its own. A Cloudflare Access self-hosted application in front of the hostname decides who can sign in (its policy), how (its login methods, including any MFA or passkeys your identity provider offers), and for how long (its session duration). Access is required: in addition to the edge gate, the Worker verifies the `Cf-Access-Jwt-Assertion` token on every `/api/*` request, checking its RS256 signature against the team's public keys, the issuer (`ACCESS_TEAM_DOMAIN`), the audience (`ACCESS_AUD`, the application's AUD tag), and expiry. It fails closed: a missing or invalid token gets `401`, and missing or malformed Access configuration or unavailable signing keys get `503`. This keeps the API closed even if the Access application is deleted or misconfigured. Sign out goes to the Access logout URL; revoking a user's Access sessions in Zero Trust signs out every device. Loopback development with `ENVIRONMENT=development` is the only mode that skips Access. See [docs/CLOUDFLARE-ACCESS.md](docs/CLOUDFLARE-ACCESS.md) for setup and details.
 
 **API boundaries.** Mutations require the exact Origin, JSON content type, and `X-Keep-Request: 1` header, in addition to the Access token. SQL values are bound parameters. Zod enforces note shape, date validity, field sizes, and safe hex colors. Notes are not rendered as HTML. The `keep` names in the request header and draft-journal key are internal compatibility identifiers, not an owner identity or external dependency.
 
-**Data exposure.** Cloudflare and authorized account administrators can read the database contents and change the Access policy. TLS protects transport; it does not provide end-to-end encryption. Unsaved drafts in `sessionStorage` are not encrypted. The Worker stores no credentials; the signed-in email is read from the Access token per request and not saved. No application analytics, advertising, external fonts, or third-party error tracker is included. Cloudflare Access, your identity provider, and Cloudflare infrastructure still process sign-in and network/security data under their own policies.
+**Data exposure.** Cloudflare and authorized account administrators can read the database contents and change the Access policy. TLS protects transport; it does not provide end-to-end encryption. Each signed-in browser keeps an unencrypted copy of all notes, plus unsent edits, until you sign out there. Anyone who can unlock the device and open the app can read them, even offline or after the Access session ends. The Worker stores no credentials; the signed-in email is read from the Access token per request and not saved. No application analytics, advertising, external fonts, or third-party error tracker is included. Cloudflare Access, your identity provider, and Cloudflare infrastructure still process sign-in and network/security data under their own policies.
 
-Do not treat a public machine as trusted merely because sign out exists. Wait for pending work to sync, sign out, and close the browser session. For a lost device, revoke your Access sessions in the Zero Trust dashboard from a trusted device, and secure the Cloudflare account with its available account protections, since whoever controls it controls the Access policy.
+Do not treat a public machine as trusted merely because sign out exists. Wait for pending work to sync, sign out, and close the browser session. For a lost device, revoke your Access sessions in the Zero Trust dashboard from a trusted device. That stops it from syncing but does not erase the notes already on it, so rely on the device's own lock and remote erase for those. Secure the Cloudflare account with its available account protections, since whoever controls it controls the Access policy.
 
 ## Local development
 
@@ -315,7 +345,7 @@ Open `http://127.0.0.1:5173`. The workspace opens without any sign-in. `setup:lo
 
 Development's HTTP and Cloudflare Access exemption applies only when `ENVIRONMENT=development` **and** the request hostname is loopback (`localhost`, `127.0.0.1`, or `[::1]`). Do not expose the dev server to the public Internet. `npm run check:deploy` refuses to deploy a config whose `ENVIRONMENT` is not `production`.
 
-If port 5173 is occupied, use `npm run dev -- --port 5175` and open the URL Vite prints. Browser tests reserve 5174. Run one local Cloudflare/Vite server at a time if your environment has debugger/runtime port conflicts.
+If port 5173 is occupied, use `npm run dev -- --port 5176` and open the URL Vite prints. Browser tests reserve 5174 and 5175. Run one local Cloudflare/Vite server at a time if your environment has debugger/runtime port conflicts.
 
 ## Deploy on your own domain
 
@@ -425,7 +455,7 @@ Create `.private/` first if it does not exist.
 
 **Retention.** Expired trash is hidden and rejected immediately at 90 days, even before the cron runs. The daily cleanup physically deletes it.
 
-**Costs.** The running services are Workers requests/CPU, static assets, D1 reads/writes/storage, R2 storage and operations for backups, Cloudflare Access (Zero Trust), DNS/TLS, and configured logs. The app is designed for personal use but does not promise zero cost or a particular plan's limits. Polling reads the whole collection and verifies the Access token each time; growth increases database work. Consult the current Cloudflare account usage, quotas, and billing before choosing a plan. No paid external application service is required by the code.
+**Costs.** The running services are Workers requests/CPU, static assets, D1 reads/writes/storage, R2 storage and operations for backups, Cloudflare Access (Zero Trust), DNS/TLS, and configured logs. The app is designed for personal use but does not promise zero cost or a particular plan's limits. Polling checks every note's save ID and verifies the Access token each time, and reads the notes themselves only when something changed; growth increases database work. Consult the current Cloudflare account usage, quotas, and billing before choosing a plan. No paid external application service is required by the code.
 
 See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the troubleshooting table, domain changes, backup/restore cautions, and deployment commands.
 
@@ -433,35 +463,42 @@ See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the troubleshooting table, doma
 
 ```sh
 npm run check          # TypeScript only
+npm run lint           # Oxlint + Prettier
 npm test              # TypeScript + production build + Vitest
 npm run test:e2e       # Playwright + isolated local Worker/D1
 npm audit             # Dependency advisory check
 npm run screenshots   # Regenerate README screenshots in docs/screenshots
 ```
 
-Vitest covers note rules, sorting, validation, link detection, security boundaries (including Access token verification), and export, nightly backup, and restore in a real local Worker/D1/R2 runtime, plus portable deployment configuration. Playwright covers API behavior, autosave, lost responses, concurrent edits, Access sign-out and session expiry, note lifecycle, undo, filters, colors, desktop/mobile layouts, caret transfer, exact checkbox targeting, one-click priority, drag reordering, nesting, long-list collapse, card stacking, due outlines, empty trash, card due dates, links, export download, keyboard shortcuts, and the web app manifest.
+Vitest covers note rules, sorting, validation, link detection, security boundaries (including Access token verification), and export, nightly backup, and restore in a real local Worker/D1/R2 runtime, plus portable deployment configuration. Playwright covers API behavior, autosave, lost responses, concurrent edits, Access sign-out and session expiry, note lifecycle, undo, filters, colors, desktop/mobile layouts, caret transfer, exact checkbox targeting, one-click priority, drag reordering, nesting, long-list collapse, card stacking, due outlines, empty trash, card due dates, links, export download, keyboard shortcuts, the web app manifest, and offline use.
 
-Browser tests use port 5174 and a fresh D1 directory under `.wrangler/e2e-*` for each run. They run in local development mode, which skips Cloudflare Access, and stub the Access logout and expiry redirects. Keep `.dev.vars` aligned with `.dev.vars.example` for the browser suite. Install Chromium before the first run. Screenshots and retained failure traces are in ignored `test-results/`. Mobile browser emulation is useful but does not replace a real iPhone/Android smoke test, especially for soft keyboards, autofill, and native date controls. No automated test signs in through a real Access application; that is part of the live check.
+Browser tests use a development server on port 5174 and, for the offline tests, a production build on port 5175. Each has a fresh D1 directory under `.wrangler/e2e-*` for each run. They run in local development mode, which skips Cloudflare Access, and stub the Access logout and expiry redirects. Keep `.dev.vars` aligned with `.dev.vars.example` for the browser suite. Install Chromium before the first run. Screenshots and retained failure traces are in ignored `test-results/`. Mobile browser emulation is useful but does not replace a real iPhone/Android smoke test, especially for soft keyboards, autofill, and native date controls. No automated test signs in through a real Access application; that is part of the live check.
 
-| Path                                     | Responsibility                                                                                                                              |
-| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `src/App.tsx`                            | Workspace, header, filters, due counts, settings, sign out, Access expiry screen.                                                           |
-| `src/components/`                        | Note cards, the stacking card grid, editor (with drag reordering and nesting), priority picker, link detection, dialogs, and icon controls. |
-| `src/editorFocus.ts`                     | Browser hit-testing to carry a clicked caret into an editor field.                                                                          |
-| `src/useNotes.ts`                        | Save queue, tab draft journal, retries, polling, and conflict recovery.                                                                     |
-| `src/api.ts`                             | Same-origin requests, timeouts, Access redirect detection, and API error handling.                                                          |
-| `src/styles.css`, `public/`              | Dark responsive styling, icons, and the web app manifest.                                                                                   |
-| `shared/notes.ts`                        | Note schema, defaults, colors, date rules, sorting, format conversion, and list nesting and reordering rules.                               |
-| `worker/index.ts`                        | Request guards, security headers, routing, assets, and scheduled entry point.                                                               |
-| `worker/security.ts`                     | Local-mode detection, Access configuration check, and Access token verification.                                                            |
-| `worker/notes.ts`                        | Versioned note writes, preferences, emptying the trash, expiry, and cleanup.                                                                |
-| `worker/backup.ts`                       | Export snapshot and nightly R2 backup with 30-day pruning.                                                                                  |
-| `migrations/`                            | D1 schema history. Add migrations rather than modifying applied ones.                                                                       |
-| `scripts/`                               | Local/production setup, deploy checks, build/deploy wrapper, test server, icon generation, and backup restore.                              |
-| `tests/`                                 | Unit, runtime/security, deployment, API, browser, and resilience coverage.                                                                  |
-| `wrangler.jsonc`, `.dev.vars.example`    | Generic templates safe for source control.                                                                                                  |
-| `wrangler.production.jsonc`, `.dev.vars` | Ignored installation-specific configuration.                                                                                                |
-| `docs/`                                  | Operations runbook, Cloudflare Access guide, and historical high-level design notes.                                                        |
+| Path                                                     | Responsibility                                                                                                                        |
+| -------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/App.tsx`                                            | Session loading and the Access expiry screen.                                                                                         |
+| `src/Workspace.tsx`                                      | View, search, open note, undo, keyboard shortcuts, and the layout around them.                                                        |
+| `src/hooks.ts`, `src/useSearch.ts`, `src/useItemDrag.ts` | Shared React hooks, the search field, and checklist drag and drop.                                                                    |
+| `src/signOut.ts`, `src/backupStatus.ts`                  | The sign-out steps, and the check that nightly backups still run.                                                                     |
+| `src/components/`                                        | Header, view links, notices, note cards, the stacking card grid, editor, priority picker, link detection, dialogs, and icon controls. |
+| `src/editorFocus.ts`                                     | Browser hit-testing to carry a clicked caret into an editor field.                                                                    |
+| `src/useNotes.ts`                                        | Save queue, retries, polling, offline state, merging, and conflict recovery.                                                          |
+| `src/offline.ts`                                         | Notes and unsent edits kept on the device, and their removal on sign out.                                                             |
+| `src/sw.js`                                              | Service worker that stores the app's files.                                                                                           |
+| `src/api.ts`                                             | Same-origin requests, timeouts, Access redirect detection, and API error handling.                                                    |
+| `src/styles.css`, `public/`                              | Dark responsive styling, icons, and the web app manifest.                                                                             |
+| `shared/notes.ts`                                        | Note schema, defaults, colors, date rules, sorting, format conversion, merging, and list nesting and reordering rules.                |
+| `worker/index.ts`                                        | Request guards, security headers, routing, assets, and scheduled entry point.                                                         |
+| `worker/security.ts`                                     | Local-mode detection, Access configuration check, and Access token verification.                                                      |
+| `worker/notes.ts`                                        | Reading notes and their tag, versioned note writes, preferences, emptying the trash, expiry, and cleanup.                             |
+| `worker/backup.ts`                                       | Export snapshot, nightly R2 backup with 30-day pruning, and backup status.                                                            |
+| `migrations/`                                            | D1 schema history. Add migrations rather than modifying applied ones.                                                                 |
+| `scripts/`                                               | Local/production setup, deploy checks, build/deploy wrapper, test server, icon generation, and backup restore.                        |
+| `shared/access.mjs`                                      | Format checks for the Access settings, used by the Worker and the deploy check.                                                       |
+| `tests/`                                                 | Unit, runtime/security, deployment, API, browser, and resilience coverage.                                                            |
+| `wrangler.jsonc`, `.dev.vars.example`                    | Generic templates safe for source control.                                                                                            |
+| `wrangler.production.jsonc`, `.dev.vars`                 | Ignored installation-specific configuration.                                                                                          |
+| `docs/`                                                  | Operations runbook, Cloudflare Access guide, and historical high-level design notes.                                                  |
 
 See [API](#api) for the routes and responses.
 

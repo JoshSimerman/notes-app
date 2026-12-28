@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { parse } from "jsonc-parser";
+import { isAudienceTag, isTeamDomain } from "../shared/access.mjs";
 
 export const productionConfig = "wrangler.production.jsonc";
 
@@ -39,14 +40,12 @@ export function validateDeployment(config) {
   ) {
     problems.push("Set the name and ID of your provisioned D1 database.");
   }
-  if (
-    !/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(vars.ACCESS_TEAM_DOMAIN ?? "")
-  ) {
+  if (!isTeamDomain(vars.ACCESS_TEAM_DOMAIN)) {
     problems.push(
       "Set ACCESS_TEAM_DOMAIN to your Zero Trust team domain, like myteam.cloudflareaccess.com.",
     );
   }
-  if (!/^[0-9a-f]{64}$/.test(vars.ACCESS_AUD ?? "")) {
+  if (!isAudienceTag(vars.ACCESS_AUD)) {
     problems.push(
       "Set ACCESS_AUD to the Access application's Application Audience (AUD) tag.",
     );

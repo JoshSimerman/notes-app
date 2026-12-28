@@ -124,42 +124,52 @@ test("desktop and mobile workspace with representative notes", async ({
   await page.screenshot({ path: "test-results/colors-mobile.png" });
 });
 
-test("short notes fill the gap under shorter columns", async ({ page }) => {
-  // Newest first, so createdAt fixes the order: Hardware store comes last.
-  const list = (title: string, count: number, createdAt: number): Note => ({
-    ...makeNote(),
-    title,
-    createdAt,
-    version: 1,
-    items: Array.from({ length: count }, (_, i) => ({
-      id: crypto.randomUUID(),
-      text: `${title} ${i + 1}`,
-      done: false,
-    })),
+for (const { width, noteWidth, gap } of [
+  { width: 1100, noteWidth: 300, gap: 18 },
+  // Wide screens widen the gap; the rows must stay packed.
+  { width: 1700, noteWidth: 480, gap: 22 },
+]) {
+  test(`short notes fill the gap under shorter columns at ${width}px`, async ({
+    page,
+  }) => {
+    // Newest first, so createdAt fixes the order: Hardware store comes last.
+    const list = (title: string, count: number, createdAt: number): Note => ({
+      ...makeNote(),
+      title,
+      createdAt,
+      version: 1,
+      items: Array.from({ length: count }, (_, i) => ({
+        id: crypto.randomUUID(),
+        text: `${title} ${i + 1}`,
+        done: false,
+      })),
+    });
+    const notes = [
+      list("Packing", 7, 4),
+      list("Reading", 12, 3),
+      list("Chores", 13, 2),
+      list("Hardware store", 1, 1),
+    ];
+    await page.route("**/api/notes", (route) =>
+      route.fulfill({
+        contentType: "application/json",
+        body: JSON.stringify({ notes, noteWidth }),
+      }),
+    );
+    await page.setViewportSize({ width, height: 1000 });
+    await page.goto("/");
+    const card = (title: string) =>
+      page.locator("article").filter({ hasText: title }).first();
+    await expect(page.locator("article")).toHaveCount(4);
+    const packing = (await card("Packing").boundingBox())!;
+    const reading = (await card("Reading").boundingBox())!;
+    const hardware = (await card("Hardware store").boundingBox())!;
+    expect(hardware.x).toBe(packing.x);
+    expect(hardware.y).toBeLessThan(reading.y + reading.height);
+    expect(hardware.y - (packing.y + packing.height)).toBeGreaterThanOrEqual(
+      gap,
+    );
+    expect(hardware.y - (packing.y + packing.height)).toBeLessThan(gap + 4);
+    await page.screenshot({ path: `test-results/masonry-${width}.png` });
   });
-  const notes = [
-    list("Packing", 7, 4),
-    list("Reading", 12, 3),
-    list("Chores", 13, 2),
-    list("Hardware store", 1, 1),
-  ];
-  await page.route("**/api/notes", (route) =>
-    route.fulfill({
-      contentType: "application/json",
-      body: JSON.stringify({ notes, noteWidth: 300 }),
-    }),
-  );
-  await page.setViewportSize({ width: 1100, height: 1000 });
-  await page.goto("/");
-  const card = (title: string) =>
-    page.locator("article").filter({ hasText: title }).first();
-  await expect(page.locator("article")).toHaveCount(4);
-  const packing = (await card("Packing").boundingBox())!;
-  const reading = (await card("Reading").boundingBox())!;
-  const hardware = (await card("Hardware store").boundingBox())!;
-  expect(hardware.x).toBe(packing.x);
-  expect(hardware.y).toBeLessThan(reading.y + reading.height);
-  expect(hardware.y - (packing.y + packing.height)).toBeGreaterThanOrEqual(18);
-  expect(hardware.y - (packing.y + packing.height)).toBeLessThan(18 + 4);
-  await page.screenshot({ path: "test-results/masonry-desktop.png" });
-});
+}

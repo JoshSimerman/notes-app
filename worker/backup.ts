@@ -1,32 +1,37 @@
 import type { Env } from "./env";
-import { RETENTION } from "./notes";
+import { cleanup, readNotes } from "./notes";
 
 export const BACKUP_DAYS = 30;
+const PREFIX = "backups/notes-";
 
 // One JSON document holds everything needed to rebuild the workspace:
 // every note still in the database (including unexpired trash) and settings.
+// A stored note that isn't valid JSON is kept as its original text.
 export async function snapshot(env: Env) {
-  const [notes, settings] = await Promise.all([
-    env.DB.prepare(
-      "SELECT document FROM notes WHERE deleted_at IS NULL OR deleted_at > ? ORDER BY id",
-    )
-      .bind(Date.now() - RETENTION)
-      .all<{ document: string }>(),
-    env.DB.prepare("SELECT note_width FROM settings WHERE id = 1").first<{
-      note_width: number;
-    }>(),
-  ]);
+  const { notes, unreadable, noteWidth } = await readNotes(env);
   return {
     format: "notes-app-export",
     version: 1,
     exportedAt: new Date().toISOString(),
-    noteWidth: settings?.note_width ?? 300,
-    notes: notes.results.map((row) => JSON.parse(row.document)),
+    noteWidth,
+    notes,
+    ...(unreadable.length ? { unreadable } : {}),
   };
 }
 
 export const backupKey = (date: Date) =>
-  `backups/notes-${date.toISOString().slice(0, 10)}.json`;
+  `${PREFIX}${date.toISOString().slice(0, 10)}.json`;
+
+async function backupKeys(bucket: R2Bucket) {
+  const keys: string[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await bucket.list({ prefix: PREFIX, cursor });
+    keys.push(...page.objects.map((o) => o.key));
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return keys.sort();
+}
 
 // Writes today's snapshot to R2 and prunes copies older than BACKUP_DAYS.
 // Installations without the BACKUPS binding simply skip this step.
@@ -36,14 +41,27 @@ export async function backup(env: Env, now = new Date()) {
     httpMetadata: { contentType: "application/json" },
   });
   const oldest = backupKey(new Date(now.getTime() - BACKUP_DAYS * 86400000));
-  const expired: string[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await env.BACKUPS.list({ prefix: "backups/", cursor });
-    expired.push(
-      ...page.objects.map((o) => o.key).filter((key) => key < oldest),
-    );
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor);
+  const expired = (await backupKeys(env.BACKUPS)).filter((key) => key < oldest);
   if (expired.length) await env.BACKUPS.delete(expired);
+}
+
+// The date of the newest backup, so the app can warn when they stop.
+export async function backupStatus(env: Env) {
+  if (!env.BACKUPS) return { enabled: false, latest: null };
+  const newest = (await backupKeys(env.BACKUPS)).at(-1);
+  return {
+    enabled: true,
+    latest: newest?.slice(PREFIX.length, -".json".length) ?? null,
+  };
+}
+
+// The jobs don't depend on each other, so one failing must not stop the other.
+// Throwing afterwards marks the run as failed in the Cloudflare dashboard.
+export async function nightly(env: Env) {
+  const results = await Promise.allSettled([cleanup(env), backup(env)]);
+  const errors = results.flatMap((r) =>
+    r.status === "rejected" ? [r.reason] : [],
+  );
+  for (const error of errors) console.error("Nightly job failed", error);
+  if (errors.length) throw new AggregateError(errors, "Nightly job failed");
 }

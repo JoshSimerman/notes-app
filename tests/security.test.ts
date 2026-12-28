@@ -183,6 +183,27 @@ describe("Cloudflare Access verification", () => {
       accessIdentity(withToken(await token()), env, false),
     ).rejects.toThrow();
   });
+  it("keeps known keys for a day while new ones can't be fetched", async () => {
+    const signedIn = { exp: now() + 7 * 86400 };
+    const valid = withToken(await token(signedIn));
+    await accessIdentity(valid, env, false);
+    const unknown = withToken(await token(signedIn, await signingKey("new")));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    fetch.mockImplementation(async () => new Response("down", { status: 502 }));
+    vi.useFakeTimers({ now: Date.now() + 2 * 3600000, toFake: ["Date"] });
+    try {
+      const calls = fetch.mock.calls.length;
+      expect(await accessIdentity(valid, env, false)).not.toBeNull();
+      expect(await accessIdentity(valid, env, false)).not.toBeNull();
+      // It asks for new keys at most once a minute.
+      expect(fetch.mock.calls.length).toBe(calls + 1);
+      await expect(accessIdentity(unknown, env, false)).rejects.toThrow();
+      vi.setSystemTime(Date.now() + 23 * 3600000);
+      await expect(accessIdentity(valid, env, false)).rejects.toThrow();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it("skips Access only for local development", async () => {
     expect(
       await accessIdentity(new Request("http://127.0.0.1/"), env, true),
@@ -200,6 +221,20 @@ describe("real Worker and D1 security boundaries", () => {
       email: "owner@example.com",
       local: false,
     });
+  });
+  it("applies its checks and headers to paths with encoded line breaks", async () => {
+    for (const path of ["/notes%0A", "/export%0D", "/settings%E2%80%A8"]) {
+      const response = await request(path, { auth: false });
+      expect(response.status).toBe(401);
+      expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+    }
+  });
+  it("allows no inline scripts or styles", async () => {
+    const policy = (await request("/session")).headers.get(
+      "Content-Security-Policy",
+    );
+    expect(policy).toContain("style-src 'self';");
+    expect(policy).not.toContain("unsafe-inline");
   });
   it("rejects hostile origins and malformed JSON", async () => {
     const note = makeNote();

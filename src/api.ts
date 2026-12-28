@@ -10,15 +10,18 @@ export async function api<T>(
   path: string,
   method = "GET",
   body?: unknown,
+  headers: Record<string, string> = {},
 ): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method,
     credentials: "same-origin",
     cache: "no-store",
-    headers:
-      method === "GET"
+    headers: {
+      ...headers,
+      ...(method === "GET"
         ? {}
-        : { "Content-Type": "application/json", "X-Keep-Request": "1" },
+        : { "Content-Type": "application/json", "X-Keep-Request": "1" }),
+    },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     // Once the Access session expires, Access answers with a redirect to its
     // login page. Surface that as a sign-in error instead of following it.
@@ -39,3 +42,5 @@ export async function api<T>(
   return data as T;
 }
 export type Session = { email: string | null; local: boolean };
+// Reloading would only reopen the copy of the app on the device.
+export const signIn = () => window.location.assign("/signin");

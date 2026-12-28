@@ -18,25 +18,31 @@ export function NotesGrid({
   const grid = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const el = grid.current!;
-    const fit = (card: HTMLElement) => {
+    // Every height is read before any span is set: alternating the two makes
+    // the browser lay out the whole page again for each card.
+    const resize = new ResizeObserver((entries) => {
       const css = getComputedStyle(el);
       const row = parseFloat(css.gridAutoRows) || 1;
       const gap = parseFloat(css.columnGap) || 0;
-      card.style.gridRowEnd = `span ${Math.ceil((card.offsetHeight + gap) / row)}`;
-    };
-    const resize = new ResizeObserver((entries) => {
-      for (const entry of entries) fit(entry.target as HTMLElement);
+      const cards = entries.map((entry) => entry.target as HTMLElement);
+      const spans = cards.map((card) =>
+        Math.ceil((card.offsetHeight + gap) / row),
+      );
+      cards.forEach((card, i) => {
+        card.style.gridRowEnd = `span ${spans[i]}`;
+      });
     });
-    const observeCards = () => {
-      resize.disconnect();
-      for (const card of el.children) resize.observe(card);
-    };
-    observeCards();
-    const added = new MutationObserver(observeCards);
-    added.observe(el, { childList: true });
+    for (const card of el.children) resize.observe(card);
+    const changed = new MutationObserver((records) => {
+      for (const { removedNodes, addedNodes } of records) {
+        for (const card of removedNodes) resize.unobserve(card as Element);
+        for (const card of addedNodes) resize.observe(card as Element);
+      }
+    });
+    changed.observe(el, { childList: true });
     return () => {
       resize.disconnect();
-      added.disconnect();
+      changed.disconnect();
     };
   }, []);
   return (

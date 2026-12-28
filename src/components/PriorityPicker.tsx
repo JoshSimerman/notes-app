@@ -1,12 +1,10 @@
 import { useState } from "react";
-import type { Note } from "../../shared/notes";
+import { priorities, priorityLabels, type Note } from "../../shared/notes";
 
-const choices = [
-  { value: "low", label: "Low", short: "Low" },
-  { value: "medium", label: "Medium", short: "Med" },
-  { value: "high", label: "High", short: "High" },
-  { value: "critical", label: "Critical", short: "Crit" },
-] as const;
+const choices = priorities.map((value) => ({
+  value,
+  ...priorityLabels[value],
+}));
 
 export function PriorityPicker({
   value = "medium",

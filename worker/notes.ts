@@ -1,29 +1,86 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { noteSchema, type Note } from "../shared/notes";
+import { noteSchema, TRASH_DAYS, type Note } from "../shared/notes";
 import type { Bindings, Env } from "./env";
 
-export const RETENTION = 90 * 86400000;
+const RETENTION = TRASH_DAYS * 86400000;
 type Row = { document: string; version: number; last_mutation: string };
-export const notes = new Hono<Bindings>();
-notes.get("/notes", async (c) => {
-  const result = await c.env.DB.prepare(
-    "SELECT document FROM notes WHERE deleted_at IS NULL OR deleted_at > ?",
+
+// Every note except expired trash.
+const selectNotes = <T>(env: Env, columns: string) =>
+  env.DB.prepare(
+    `SELECT ${columns} FROM notes WHERE deleted_at IS NULL OR deleted_at > ? ORDER BY id`,
   )
     .bind(Date.now() - RETENTION)
-    .all<{ document: string }>();
-  const settings = await c.env.DB.prepare(
+    .all<T>();
+async function readWidth(env: Env) {
+  const settings = await env.DB.prepare(
     "SELECT note_width FROM settings WHERE id = 1",
   ).first<{ note_width: number }>();
-  return c.json({
-    notes: result.results.map((r) => JSON.parse(r.document)),
-    noteWidth: settings?.note_width ?? 300,
+  return settings?.note_width ?? 300;
+}
+// Identifies what readNotes returns: every save has its own mutation ID, so any
+// saved, deleted, expired, or restored note gives a different tag.
+type Saved = { id: string; last_mutation: string };
+async function contentTag(rows: Saved[], noteWidth: number) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(
+      JSON.stringify([noteWidth, rows.map((r) => [r.id, r.last_mutation])]),
+    ),
+  );
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0"),
+  ).join("");
+}
+async function currentTag(env: Env) {
+  const [rows, noteWidth] = await Promise.all([
+    selectNotes<Saved>(env, "id, last_mutation"),
+    readWidth(env),
+  ]);
+  return contentTag(rows.results, noteWidth);
+}
+// A stored note that isn't valid JSON is set aside so the others still load.
+export async function readNotes(env: Env) {
+  const [rows, noteWidth] = await Promise.all([
+    selectNotes<Saved & { document: string }>(
+      env,
+      "id, last_mutation, document",
+    ),
+    readWidth(env),
+  ]);
+  const notes: Note[] = [];
+  const unreadable: { id: string; document: string }[] = [];
+  for (const { id, document } of rows.results)
+    try {
+      notes.push(JSON.parse(document));
+    } catch {
+      console.error("Unreadable note", id);
+      unreadable.push({ id, document });
+    }
+  const tag = await contentTag(rows.results, noteWidth);
+  return { notes, unreadable, noteWidth, tag };
+}
+// Malformed JSON fails validation like any other bad input.
+const readBody = (c: Context<Bindings>): Promise<unknown> =>
+  c.req.json().catch((error) => {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
   });
+
+export const notes = new Hono<Bindings>();
+// The app polls this, naming the tag of the notes it already has.
+notes.get("/notes", async (c) => {
+  const known = c.req.header("X-Keep-Tag");
+  if (known && known === (await currentTag(c.env)))
+    return c.json({ unchanged: true });
+  const { unreadable, ...data } = await readNotes(c.env);
+  return c.json({ ...data, unreadable: unreadable.length });
 });
 notes.put("/notes/:id", async (c) => {
   const parsed = z
     .object({ note: noteSchema, mutationId: z.uuid() })
-    .safeParse(await c.req.json());
+    .safeParse(await readBody(c));
   if (!parsed.success || parsed.data.note.id !== c.req.param("id"))
     return c.json(
       { error: "This note contains invalid or oversized fields." },
@@ -103,7 +160,7 @@ notes.put("/notes/:id", async (c) => {
 notes.delete("/trash", async (c) => {
   const parsed = z
     .object({ ids: z.array(z.uuid()).max(10000) })
-    .safeParse(await c.req.json());
+    .safeParse(await readBody(c));
   if (!parsed.success)
     return c.json({ error: "Choose the notes to delete." }, 400);
   const result = await c.env.DB.prepare(
@@ -116,7 +173,7 @@ notes.delete("/trash", async (c) => {
 notes.put("/settings", async (c) => {
   const parsed = z
     .object({ noteWidth: z.number().int().min(240).max(440) })
-    .safeParse(await c.req.json());
+    .safeParse(await readBody(c));
   if (!parsed.success)
     return c.json({ error: "Choose a note width between 240 and 440." }, 400);
   await c.env.DB.prepare("UPDATE settings SET note_width = ? WHERE id = 1")

@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { memo, useRef } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -17,6 +17,7 @@ import {
   listRows,
   noteColor,
   toggleItem,
+  trashDaysLeft,
   type ItemRow,
   type Note,
 } from "../../shared/notes";
@@ -25,18 +26,23 @@ import { Linkified } from "./Linkified";
 import { PriorityPicker } from "./PriorityPicker";
 import { clickedOffset, type EditorFocus } from "../editorFocus";
 
-export function NoteCard({
+// Drawn again only when one of these changes, so typing in one note doesn't
+// redraw every card: the callbacks must keep the same identity.
+export const NoteCard = memo(function NoteCard({
   note,
+  today,
   onChange,
-  onOpen,
+  onOpen: openNote,
 }: {
   note: Note;
+  today: Date;
   onChange: (note: Note) => void;
-  onOpen: (focus?: EditorFocus) => void;
+  onOpen: (id: string, focus?: EditorFocus) => void;
 }) {
-  const due = dueStatus(note.dueDate);
+  const onOpen = (focus?: EditorFocus) => openNote(note.id, focus);
+  const due = dueStatus(note.dueDate, today);
   const background = noteColor(note.color);
-  const attention = dueAttention(note);
+  const attention = dueAttention(note, today);
   const { active, completed } = listRows(note.items);
   // Long lists can fold down to their first few unchecked items.
   const collapsible = active.length > 10;
@@ -234,14 +240,7 @@ export function NoteCard({
       <div className="card-footer">
         {trashed ? (
           <span className="note-kind">
-            {Math.max(
-              0,
-              90 -
-                Math.floor(
-                  (Date.now() - (note.deletedAt ?? Date.now())) / 86400000,
-                ),
-            )}{" "}
-            days left
+            {trashDaysLeft(note, today)} days left
           </span>
         ) : (
           <PriorityPicker
@@ -296,4 +295,4 @@ export function NoteCard({
       </div>
     </article>
   );
-}
+});

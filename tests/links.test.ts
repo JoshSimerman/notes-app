@@ -24,6 +24,22 @@ describe("link detection", () => {
       "https://en.wikipedia.org/wiki/Foo_(bar)",
     ]);
   });
+  it("drops only the brackets and punctuation the sentence added", () => {
+    expect(urls("[(https://example.com/a_(b))].")).toEqual([
+      "https://example.com/a_(b)",
+    ]);
+    expect(urls("https://example.com/a)b")).toEqual([
+      "https://example.com/a)b",
+    ]);
+  });
+  it("stays fast on long runs of brackets and punctuation", () => {
+    const start = performance.now();
+    expect(urls(`https://example.com/${")".repeat(90000)}`)).toEqual([
+      "https://example.com/",
+    ]);
+    urls(`https://example.com/${".".repeat(90000)}x`);
+    expect(performance.now() - start).toBeLessThan(500);
+  });
   it("never links other schemes", () => {
     expect(
       urls("javascript:alert(1) data:text/html,x ftp://example.com file:///c"),

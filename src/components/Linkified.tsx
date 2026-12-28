@@ -2,17 +2,25 @@ import { ExternalLink } from "lucide-react";
 
 // Only http(s) addresses become links; trailing sentence punctuation stays text.
 const urlPattern = /https?:\/\/[^\s<>"]+/g;
-const trailing = /[.,;:!?'"]+$/;
+const punctuation = ".,;:!?'\"";
+const opening = "([{";
+const closing = ")]}";
 
 function trimUrl(raw: string) {
-  let url = raw.replace(trailing, "");
-  // Drop a closing bracket that belongs to the surrounding sentence.
-  for (const [open, close] of ["()", "[]", "{}"])
-    while (
-      url.endsWith(close) &&
-      url.split(close).length > url.split(open).length
-    )
-      url = url.slice(0, -1).replace(trailing, "");
+  // How many more of each bracket close than open: those belong to the
+  // surrounding sentence and are dropped from the end.
+  const extra = [0, 0, 0];
+  for (const char of raw) {
+    if (opening.includes(char)) extra[opening.indexOf(char)]--;
+    else if (closing.includes(char)) extra[closing.indexOf(char)]++;
+  }
+  let end = raw.length;
+  for (; end > 0; end--) {
+    const char = raw[end - 1];
+    if (punctuation.includes(char)) continue;
+    if (!closing.includes(char) || extra[closing.indexOf(char)]-- <= 0) break;
+  }
+  const url = raw.slice(0, end);
   try {
     const parsed = new URL(url);
     return parsed.protocol === "http:" || parsed.protocol === "https:"

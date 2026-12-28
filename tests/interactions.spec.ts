@@ -186,6 +186,68 @@ test("list items reorder by dragging the handle or with arrow keys", async ({
   expect(await saved()).toEqual(["Bravo", "Done", "Alpha", "Charlie"]);
 });
 
+test("a drag that outlasts the previous drag's save does not fork the note", async ({
+  page,
+}) => {
+  const title = `Back to back ${crypto.randomUUID().slice(0, 8)}`;
+  const item = (text: string) => ({
+    id: crypto.randomUUID(),
+    text,
+    done: false,
+  });
+  const note = {
+    ...makeNote(),
+    title,
+    items: [item("Alpha"), item("Bravo"), item("Charlie")],
+  };
+  await page.goto("/");
+  const response = await page.request.put(`/api/notes/${note.id}`, {
+    headers: { Origin: "http://127.0.0.1:5174", "X-Keep-Request": "1" },
+    data: { note, mutationId: crypto.randomUUID() },
+  });
+  expect(response.ok()).toBeTruthy();
+  await page.reload();
+  await page.getByRole("button", { name: title, exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "Note editor" });
+  const handle = (text: string) =>
+    editor.getByRole("button", { name: `Reorder ${text}` });
+  const dragBelow = async (text: string, target: string) => {
+    const from = (await handle(text).boundingBox())!;
+    const below = (await editor
+      .locator(".editor-item")
+      .filter({ has: page.getByRole("button", { name: `Reorder ${target}` }) })
+      .boundingBox())!;
+    await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+    await page.mouse.down();
+    return () =>
+      page.mouse
+        .move(from.x + from.width / 2, below.y + below.height, { steps: 8 })
+        .then(() => page.mouse.up());
+  };
+  await (
+    await dragBelow("Alpha", "Charlie")
+  )();
+  // Pick up the next item before the first drop saves, and hold it until then.
+  const firstSave = page.waitForResponse(
+    (r) =>
+      r.url().includes(`/api/notes/${note.id}`) &&
+      r.request().method() === "PUT",
+  );
+  const drop = await dragBelow("Bravo", "Alpha");
+  expect((await firstSave).status()).toBe(200);
+  await drop();
+  await expect(editor.getByRole("status")).toHaveText("All saved");
+  const notes = (await (await page.request.get("/api/notes")).json()).notes as {
+    id: string;
+    title: string;
+    items: { text: string }[];
+  }[];
+  expect(notes.filter((n) => n.title.startsWith(title))).toHaveLength(1);
+  expect(notes.find((n) => n.id === note.id)!.items.map((i) => i.text)).toEqual(
+    ["Charlie", "Alpha", "Bravo"],
+  );
+});
+
 test("web addresses in notes are links that open without opening the editor", async ({
   page,
   context,
